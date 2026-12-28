@@ -85,13 +85,7 @@ const sprintSchema = z
 const epicSchema = z.string().min(1).max(120);
 
 /** A calendar day; a rolled-over date like 2026-02-30 is rejected. */
-const daySchema = z
-  .string()
-  .regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD.')
-  .refine(
-    (day) => new Date(`${day}T00:00:00Z`).toISOString().slice(0, 10) === day,
-    'Not a real date.',
-  );
+const daySchema = z.iso.date('Use a real date, YYYY-MM-DD.');
 
 /** The start of the day where this runs, as the Kanbio web sends it. */
 const dayStart = (day: string) => new Date(`${day}T00:00:00`).toISOString();

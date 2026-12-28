@@ -554,6 +554,11 @@ describe('Per-project workflows', () => {
       end_date: '2026-03-10',
     });
     assert.equal(unreal.isError, true);
+    for (const start_date of ['2026-13-01', 'mañana']) {
+      const invalid = await call('create_sprint', { project: 'SUP', start_date, end_date: '2027-01-10' });
+      assert.equal(invalid.isError, true);
+      assert.match(invalid.text, /Use a real date, YYYY-MM-DD/);
+    }
     assert.equal(api.writes().length, 0);
   });
 
