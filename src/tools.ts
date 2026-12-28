@@ -18,15 +18,19 @@ import {
   readableText,
   ticketDetail,
   ticketLine,
+  truncate,
   withMentions,
 } from './format.js';
 import {
   allowedTargets,
   CommentNode,
+  Epic,
+  EPIC_COLORS,
   findState,
   Kanbio,
   Member,
   matchPeople,
+  normalize,
   personName,
   PRIORITIES,
   Sprint,
@@ -78,6 +82,7 @@ const sprintSchema = z
   .min(1)
   .max(80)
   .describe('"active" (the active sprint), "backlog", or a sprint name.');
+const epicSchema = z.string().min(1).max(120);
 
 /** A calendar day; a rolled-over date like 2026-02-30 is rejected. */
 const daySchema = z
@@ -99,6 +104,8 @@ const attachmentsSchema = z
   .describe(
     `Files or photos to attach (evidence, screenshots…): absolute paths of local files on the machine running this server. Kanbio takes ${ACCEPTED_TYPES_TEXT}. They are uploaded and placed at the end of the text.`,
   );
+
+const EPIC_DESCRIPTION_LIMIT = 200;
 
 type Result = CallToolResult;
 
@@ -143,6 +150,21 @@ async function namesFor(kanbio: Kanbio, tickets: Ticket[]): Promise<Names> {
     }),
   );
   return names;
+}
+
+/** The epic a ticket should go to; null for "none". */
+async function epicOrNone(
+  kanbio: Kanbio,
+  projectId: string,
+  query: string,
+): Promise<Epic | null> {
+  return query.trim().toLowerCase() === 'none' ? null : kanbio.epic(projectId, query);
+}
+
+/** One line per epic: name, due date and the start of its description. */
+function epicLine(epic: Epic): string {
+  const description = epic.description?.replace(/\s+/g, ' ').trim();
+  return `${epic.name}${epic.dueDate ? ` · due ${epic.dueDate}` : ''}${description ? ` · ${truncate(description, EPIC_DESCRIPTION_LIMIT)}` : ''}`;
 }
 
 /** An assignee filter for the search: "me", "none" or a user id. */
@@ -312,7 +334,7 @@ export function registerTools(server: McpServer, kanbio: Kanbio): void {
     {
       title: 'Get a ticket',
       description:
-        'Read one ticket by key: status and the states it can move to (each project has its own workflow), type, priority, assignee, sprint, description and its comments (threads, oldest first; "via AI" marks comments written through a token).',
+        'Read one ticket by key: status and the states it can move to (each project has its own workflow), type, priority, assignee, sprint, epic, description and its comments (threads, oldest first; "via AI" marks comments written through a token).',
       inputSchema: {
         key: keySchema,
         include_comments: z.boolean().default(true),
@@ -322,15 +344,17 @@ export function registerTools(server: McpServer, kanbio: Kanbio): void {
     (input) =>
       run(async () => {
         const ticket = await kanbio.ticket(input.key);
-        const [names, comments, workflow] = await Promise.all([
+        const [names, comments, workflow, epic] = await Promise.all([
           namesFor(kanbio, [ticket]),
           input.include_comments
             ? kanbio.api.get<CommentNode[]>(`/tickets/${ticket.id}/comments`)
             : Promise.resolve(null),
           // The ticket is still worth reading without its workflow.
           kanbio.ticketWorkflow(ticket).catch(() => null),
+          // Also without its epic: an older API does not let tokens read them.
+          kanbio.ticketEpic(ticket).catch(() => undefined),
         ]);
-        return ticketDetail(ticket, names, comments, workflow);
+        return ticketDetail(ticket, names, comments, workflow, epic?.name);
       }),
   );
 
@@ -362,6 +386,24 @@ export function registerTools(server: McpServer, kanbio: Kanbio): void {
             return `${s.name} · ${s.status}${dates}${s.goal ? ` · goal: ${s.goal}` : ''}`;
           })
           .join('\n');
+      }),
+  );
+
+  server.registerTool(
+    'list_epics',
+    {
+      title: 'List epics',
+      description:
+        'List the epics of a project, newest first, with their due date and the start of their description when they have them. The names are what `epic` takes in create_ticket and update_ticket. Needs the tickets:read permission.',
+      inputSchema: { project: projectSchema },
+      annotations: READ,
+    },
+    (input) =>
+      run(async () => {
+        const project = await kanbio.project(input.project);
+        const epics = await kanbio.projectEpics(project.id);
+        if (epics.length === 0) return `${project.key} has no epics.`;
+        return epics.map(epicLine).join('\n');
       }),
   );
 
@@ -535,7 +577,7 @@ export function registerTools(server: McpServer, kanbio: Kanbio): void {
     {
       title: 'Create a ticket',
       description:
-        "Create a ticket in a project, reported by the token owner. It starts in the first state of the project's workflow (To Do in the classic one). Optionally assign it (needs tickets:assign) or plan it into a sprint (needs sprints:write); otherwise it goes to the backlog. With `parent` (a ticket key in the same project) it is created as a subtask of that ticket; a subtask inherits the parent's sprint and epic unless you give a sprint (use sprint backlog to keep it out of any sprint). Files or photos in `attachments` go at the end of the description. Needs the tickets:create permission.",
+        "Create a ticket in a project, reported by the token owner. It starts in the first state of the project's workflow (To Do in the classic one). Optionally assign it (needs tickets:assign) or plan it into a sprint (needs sprints:write); otherwise it goes to the backlog. With `parent` (a ticket key in the same project) it is created as a subtask of that ticket; a subtask inherits the parent's sprint and epic unless you give a `sprint` or an `epic` (sprint \"backlog\" keeps it out of any sprint, epic \"none\" out of any epic). Setting the epic needs no other permission. Files or photos in `attachments` go at the end of the description. Needs the tickets:create permission.",
       inputSchema: {
         project: projectSchema,
         title: z.string().min(1).max(200),
@@ -554,6 +596,11 @@ export function registerTools(server: McpServer, kanbio: Kanbio): void {
           .describe(`Fibonacci: ${STORY_POINTS.join(', ')}.`),
         assignee: personSchema.optional(),
         sprint: sprintSchema.optional(),
+        epic: epicSchema
+          .optional()
+          .describe(
+            'Epic of the project, by name (see list_epics). On a subtask, "none" keeps it from inheriting the epic of its parent.',
+          ),
         parent: parentSchema
           .optional()
           .describe(
@@ -578,6 +625,9 @@ export function registerTools(server: McpServer, kanbio: Kanbio): void {
           input.sprint && wantedSprint !== 'backlog'
             ? await kanbio.sprint(project.id, input.sprint)
             : null;
+        const epic = input.epic
+          ? await epicOrNone(kanbio, project.id, input.epic)
+          : undefined;
         // "backlog" on a subtask must not inherit the parent's sprint.
         const backlog = Boolean(parent) && wantedSprint === 'backlog';
         const create = (description: string | undefined) =>
@@ -591,6 +641,8 @@ export function registerTools(server: McpServer, kanbio: Kanbio): void {
             ...(assignee ? { assigneeId: assignee.id } : {}),
             ...(sprint ? { sprintId: sprint.id } : {}),
             ...(backlog ? { sprintId: null } : {}),
+            // null ("none") on a subtask must not inherit the parent's epic.
+            ...(epic === undefined ? {} : { epicId: epic?.id ?? null }),
             ...(parent ? { parentId: parent.id } : {}),
           });
         const { result: ticket, files } = input.attachments
@@ -605,12 +657,14 @@ export function registerTools(server: McpServer, kanbio: Kanbio): void {
               create,
             )
           : { result: await create(input.description), files: [] };
-        // A subtask may have inherited the sprint of its parent.
+        // A subtask may have inherited the sprint and the epic of its parent.
         const inherited = !sprint && ticket.sprintId
           ? (await kanbio.projectSprints(project.id)).find((s) => s.id === ticket.sprintId)
           : undefined;
         const where = sprint?.name ?? inherited?.name ?? (ticket.sprintId ? 'a sprint' : 'backlog');
-        return `Created ${ticket.key}${parent ? ` as a subtask of ${parent.key}` : ''}: "${ticket.title}" (${ticket.status}, ${where}${assignee ? `, assigned to ${personName(assignee)}` : ''})${files.length ? ` with ${filesText(files)}` : ''}.`;
+        const epicName =
+          epic?.name ?? (await kanbio.ticketEpic(ticket).catch(() => undefined))?.name;
+        return `Created ${ticket.key}${parent ? ` as a subtask of ${parent.key}` : ''}: "${ticket.title}" (${ticket.status}, ${where}${epicName ? `, epic ${epicName}` : ''}${assignee ? `, assigned to ${personName(assignee)}` : ''})${files.length ? ` with ${filesText(files)}` : ''}.`;
       }),
   );
 
@@ -619,7 +673,7 @@ export function registerTools(server: McpServer, kanbio: Kanbio): void {
     {
       title: 'Update a ticket',
       description:
-        'Edit the fields of a ticket: title, description, type, priority, story points or labels. Only the fields given change. Status, assignee and sprint have their own tools. `parent` makes the ticket a subtask of another ticket of the project (a key), moves it to another parent, or unlinks it ("none"); a ticket that has subtasks cannot become a subtask. Files or photos in `attachments` go at the end of the description (the new one, or the current one when no description is given). A new description keeps the files of the current one: each "[file: name]" that get_ticket showed stays as that file, and the rest go at the end; null clears the description and its files. Needs the tickets:edit permission.',
+        'Edit the fields of a ticket: title, description, type, priority, story points or labels. Only the fields given change. Status, assignee and sprint have their own tools. `epic` puts the ticket in an epic of its project, by name, or takes it out of its epic ("none"). `parent` makes the ticket a subtask of another ticket of the project (a key), moves it to another parent, or unlinks it ("none"); a ticket that has subtasks cannot become a subtask. Files or photos in `attachments` go at the end of the description (the new one, or the current one when no description is given). A new description keeps the files of the current one: each "[file: name]" that get_ticket showed stays as that file, and the rest go at the end; null clears the description and its files. Needs the tickets:edit permission.',
       inputSchema: {
         key: keySchema,
         title: z.string().min(1).max(200).optional(),
@@ -645,6 +699,11 @@ export function registerTools(server: McpServer, kanbio: Kanbio): void {
           .max(20)
           .optional()
           .describe('Replaces every label.'),
+        epic: epicSchema
+          .optional()
+          .describe(
+            'Epic of the ticket\'s project, by name (see list_epics), or "none" to leave the ticket without an epic.',
+          ),
         parent: parentSchema
           .optional()
           .describe(
@@ -664,9 +723,14 @@ export function registerTools(server: McpServer, kanbio: Kanbio): void {
         if (input.story_points !== undefined) patch.storyPoints = input.story_points;
         if (input.labels !== undefined) patch.labels = input.labels;
         const fields = Object.keys(patch);
-        if (fields.length === 0 && !input.attachments && input.parent === undefined) {
+        if (
+          fields.length === 0 &&
+          !input.attachments &&
+          input.parent === undefined &&
+          input.epic === undefined
+        ) {
           throw new ToolInputError(
-            'Nothing to change: give at least one of title, description, type, priority, story_points, labels, parent or attachments.',
+            'Nothing to change: give at least one of title, description, type, priority, story_points, labels, epic, parent or attachments.',
           );
         }
         const ticket = await kanbio.ticket(input.key);
@@ -676,6 +740,11 @@ export function registerTools(server: McpServer, kanbio: Kanbio): void {
             ? null
             : (await kanbio.parentTicket(ticket.projectId, input.parent)).id;
           fields.push('parent');
+        }
+        if (input.epic !== undefined) {
+          const epic = await epicOrNone(kanbio, ticket.projectId, input.epic);
+          patch.epicId = epic?.id ?? null;
+          fields.push(`epic: ${epic?.name ?? 'none'}`);
         }
         // The AI never sees the file tokens: keep the files it cannot write back.
         if (typeof input.description === 'string') {
@@ -793,6 +862,43 @@ export function registerTools(server: McpServer, kanbio: Kanbio): void {
         } catch (error) {
           return `Created ${summary(created)}, but its name/goal were not saved: ${describeError(error)}`;
         }
+      }),
+  );
+
+  server.registerTool(
+    'create_epic',
+    {
+      title: 'Create an epic',
+      description:
+        'Create an epic in a project. If the project already has an epic with that name (case and accents do not matter), nothing is created and the answer says so. To put tickets in it, use `epic` in create_ticket or update_ticket. Needs the sprints:write permission and the PM role in the project (or superadmin).',
+      inputSchema: {
+        project: projectSchema,
+        name: z.string().trim().min(1).max(120).describe('Epic name.'),
+        description: z.string().trim().max(1000).optional(),
+        color: z.enum(EPIC_COLORS).optional().describe('violet by default.'),
+        due_date: daySchema.optional().describe('Due date, YYYY-MM-DD.'),
+      },
+      annotations: { ...WRITE, idempotentHint: true },
+    },
+    (input) =>
+      run(async () => {
+        const project = await kanbio.project(input.project);
+        // Fresh: a cached list could miss an epic created a moment ago.
+        kanbio.forgetEpics(project.id);
+        const existing = (await kanbio.projectEpics(project.id)).find(
+          (epic) => normalize(epic.name) === normalize(input.name),
+        );
+        if (existing) {
+          return `${project.key} already has that epic, nothing was created: ${epicLine(existing)}`;
+        }
+        const created = await kanbio.api.post<Epic>(`/projects/${project.id}/epics`, {
+          name: input.name,
+          description: input.description,
+          color: input.color,
+          dueDate: input.due_date,
+        });
+        kanbio.forgetEpics(project.id);
+        return `Created epic in ${project.key} (${created.color}): ${epicLine(created)}`;
       }),
   );
 }

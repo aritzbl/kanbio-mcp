@@ -129,7 +129,7 @@ function subtaskLines(ticket: Ticket, names: Names): string[] {
 const DESCRIPTION_LIMIT = 4000;
 
 /**
- * The whole ticket. With the workflow of its project it also says whether the
+ * The whole ticket, with the name of its epic when given. With the workflow of its project it also says whether the
  * status counts as finished and where the ticket can move.
  */
 export function ticketDetail(
@@ -137,6 +137,7 @@ export function ticketDetail(
   names: Names,
   comments: CommentNode[] | null,
   workflow: Workflow | null = null,
+  epicName?: string,
 ): string {
   const state = workflow?.states.find((s) => s.id === ticket.stateId);
   const lines = [
@@ -147,7 +148,7 @@ export function ticketDetail(
       : []),
     `Type: ${ticket.type} · Priority: ${ticket.priority}${ticket.storyPoints ? ` · ${ticket.storyPoints} story points` : ''}`,
     `Assignee: ${person(names, ticket.assigneeId)} · Reporter: ${person(names, ticket.reporterId)}`,
-    `Sprint: ${sprintName(names, ticket.sprintId)}${ticket.labels.length ? ` · Labels: ${ticket.labels.join(', ')}` : ''}`,
+    `Sprint: ${sprintName(names, ticket.sprintId)}${epicName ? ` · Epic: ${epicName}` : ''}${ticket.labels.length ? ` · Labels: ${ticket.labels.join(', ')}` : ''}`,
     `Updated: ${ticket.updatedAt.slice(0, 16).replace('T', ' ')} UTC`,
     ...subtaskLines(ticket, names),
     '',
@@ -183,6 +184,6 @@ function commentLine(comment: CommentNode, names: Names, indent: string): string
   return `${indent}- [${when}] ${person(names, comment.authorId)}${via}: ${truncate(readableText(comment.content), 1500)}`;
 }
 
-function truncate(text: string, max: number): string {
+export function truncate(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max)}… (truncated)` : text;
 }

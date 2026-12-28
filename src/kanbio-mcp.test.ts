@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { after, before, beforeEach, describe, it } from 'node:test';
+import { after, afterEach, before, beforeEach, describe, it } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -7,6 +7,7 @@ import { KanbioApiError, KanbioClient, NETWORK_ERROR, readConfig } from './clien
 import { describeError } from './errors.js';
 import { readableText, withMentions } from './format.js';
 import {
+  Epic,
   findState,
   Kanbio,
   matchPeople,
@@ -281,11 +282,21 @@ const newSprint = {
   endDate: '2026-11-30T03:00:00.000Z',
 };
 
+const newEpic: Epic = { id: 'ep-9', name: 'Refunds', description: null, color: 'violet', dueDate: null };
+
+/** What an API from before the epic tools answers to a token on every epic route. */
+const epicsClosed = () => new KanbioApiError(403, 'This action is not available to API tokens');
+
 /** Answers like the Kanbio API for a few tickets and records every call. */
 class FakeApi {
   calls: Call[] = [];
   /** When set, PATCH fails with it. */
   patchError: KanbioApiError | null = null;
+  /** When set, creating an epic fails with it. */
+  epicError: KanbioApiError | null = null;
+  /** An older API: the epic routes are closed to tokens. */
+  oldApi = false;
+  epics: Epic[] = [];
   tickets = [
     ticket('t-1', 'SUP-1', 'p-sup', 's-triage'),
     ticket('t-2', 'SUP-2', 'p-sup', 's-closed'),
@@ -336,6 +347,10 @@ class FakeApi {
         ? [{ id: 'sp-1', name: 'Sprint 1', goal: null, status: 'active', startDate: null, endDate: null }]
         : [];
     }
+    if (project?.[2] === 'epics') {
+      if (this.oldApi) throw epicsClosed();
+      return project[1] === 'p-sup' ? this.epics : [];
+    }
     if (/^\/tickets\/[^/]+\/comments$/.test(path)) return [];
     throw new Error(`Unexpected GET ${path}`);
   }
@@ -352,11 +367,16 @@ class FakeApi {
   async post(path: string, body: Record<string, unknown>): Promise<unknown> {
     this.calls.push({ method: 'POST', path, body });
     if (/^\/projects\/[^/]+\/sprints$/.test(path)) return newSprint;
+    if (/^\/projects\/[^/]+\/epics$/.test(path)) {
+      if (this.epicError) throw this.epicError;
+      return { ...newEpic, ...JSON.parse(JSON.stringify(body)) };
+    }
     if (path === '/projects/p-sup/tickets') {
-      // Like the API: a subtask inherits the sprint of its parent when none is sent.
+      // Like the API: a subtask inherits the sprint and epic of its parent when none is sent.
       const parent = this.tickets.find((t) => t.id === body.parentId);
       const sprintId = 'sprintId' in body ? body.sprintId : (parent?.sprintId ?? null);
-      return { ...ticket('t-new', 'SUP-9', 'p-sup', 's-new'), title: String(body.title), sprintId };
+      const epicId = 'epicId' in body ? body.epicId : (parent?.epicId ?? null);
+      return { ...ticket('t-new', 'SUP-9', 'p-sup', 's-new'), title: String(body.title), sprintId, epicId };
     }
     throw new Error(`Unexpected POST ${path}`);
   }
@@ -627,6 +647,185 @@ describe('Per-project workflows', () => {
     assert.equal(api.lastSearch()?.assigneeId, 'me');
     await call('my_tickets', { include_done: true });
     assert.equal(api.lastSearch()?.done, undefined);
+  });
+});
+
+describe('Epics', () => {
+  let api: FakeApi;
+  let client: Client;
+
+  async function call(name: string, args: Record<string, unknown>) {
+    const result = await client.callTool({ name, arguments: args });
+    const content = result.content as { type: string; text: string }[];
+    return { text: content.map((c) => c.text).join('\n'), isError: result.isError === true };
+  }
+  const epicReads = () => api.calls.filter((c) => c.method === 'GET' && c.path.endsWith('/epics')).length;
+
+  // A server per test: the epics are cached.
+  beforeEach(async () => {
+    api = new FakeApi();
+    api.epics = [
+      { id: 'ep-1', name: 'Facturación', description: 'Invoices\nand taxes', color: 'blue', dueDate: '2026-12-31' },
+      { id: 'ep-2', name: 'Checkout', description: null, color: 'violet', dueDate: null },
+      { id: 'ep-3', name: 'Checkout mobile', description: null, color: 'red', dueDate: null },
+    ];
+    api.tickets.find((t) => t.key === 'SUP-3')!.epicId = 'ep-1';
+    const server = new McpServer({ name: 'kanbio', version: 'test' });
+    registerTools(server, new Kanbio(api as unknown as KanbioClient));
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    client = new Client({ name: 'test', version: '1.0.0' });
+    await Promise.all([server.connect(serverSide), client.connect(clientSide)]);
+  });
+  afterEach(() => client.close());
+
+  it('list_epics shows name, due date and description', async () => {
+    const result = await call('list_epics', { project: 'sup' });
+    assert.equal(
+      result.text,
+      'Facturación · due 2026-12-31 · Invoices and taxes\nCheckout\nCheckout mobile',
+    );
+    assert.equal((await call('list_epics', { project: 'CLS' })).text, 'CLS has no epics.');
+  });
+
+  it('create_epic sends the fields and the next read sees the new epic', async () => {
+    await call('list_epics', { project: 'SUP' });
+    const result = await call('create_epic', {
+      project: 'sup',
+      name: '  Refunds ',
+      description: 'Money back',
+      color: 'teal',
+      due_date: '2027-01-15',
+    });
+    assert.equal(result.isError, false);
+    assert.equal(result.text, 'Created epic in SUP (teal): Refunds · due 2027-01-15 · Money back');
+    assert.deepEqual(api.writes(), [
+      {
+        method: 'POST',
+        path: '/projects/p-sup/epics',
+        body: { name: 'Refunds', description: 'Money back', color: 'teal', dueDate: '2027-01-15' },
+      },
+    ]);
+    api.epics = [newEpic, ...api.epics];
+    assert.match((await call('list_epics', { project: 'SUP' })).text, /^Refunds$/m);
+  });
+
+  it('create_epic does not duplicate a name, even one created after the last read', async () => {
+    await call('list_epics', { project: 'SUP' });
+    api.epics = [newEpic, ...api.epics];
+    for (const name of ['REFUNDS', 'facturacion']) {
+      const result = await call('create_epic', { project: 'SUP', name });
+      assert.equal(result.isError, false);
+      assert.match(result.text, /^SUP already has that epic, nothing was created: (Refunds|Facturación)/);
+    }
+    assert.equal(api.writes().length, 0);
+  });
+
+  it('create_epic keeps to the limits of the API', async () => {
+    for (const bad of [
+      { name: '   ' },
+      { name: 'x'.repeat(121) },
+      { name: 'x', description: 'x'.repeat(1001) },
+      { name: 'x', color: 'black' },
+      { name: 'x', due_date: '2026-02-30' },
+    ]) {
+      assert.equal((await call('create_epic', { project: 'SUP', ...bad })).isError, true);
+    }
+    assert.equal(api.writes().length, 0);
+  });
+
+  it('create_epic explains a missing permission or role', async () => {
+    api.epicError = new KanbioApiError(403, 'This API token lacks the permission: sprints:write');
+    const scope = await call('create_epic', { project: 'SUP', name: 'Refunds' });
+    assert.equal(scope.isError, true);
+    assert.match(scope.text, /sprints:write/);
+    api.epicError = new KanbioApiError(403, 'You need PM permissions in this project');
+    assert.match((await call('create_epic', { project: 'SUP', name: 'Refunds' })).text, /only a PM/);
+  });
+
+  it('create_ticket puts the ticket in an epic by name', async () => {
+    const result = await call('create_ticket', { project: 'SUP', title: 'Pay', type: 'task', epic: 'FACTURACION' });
+    assert.equal(result.text, 'Created SUP-9: "Pay" (Nuevo, backlog, epic Facturación).');
+    assert.equal(api.writes()[0].body?.epicId, 'ep-1');
+    await call('create_ticket', { project: 'SUP', title: 'Plain', type: 'task' });
+    assert.equal('epicId' in (api.writes()[1].body ?? {}), false);
+  });
+
+  it('a subtask inherits the epic of its parent, unless epic is "none"', async () => {
+    const args = { project: 'SUP', title: 'Sub', type: 'task', parent: 'SUP-3' };
+    const inherits = await call('create_ticket', args);
+    assert.match(inherits.text, /\(Nuevo, Sprint 1, epic Facturación\)/);
+    assert.equal('epicId' in (api.writes()[0].body ?? {}), false);
+    const none = await call('create_ticket', { ...args, epic: 'None' });
+    assert.match(none.text, /\(Nuevo, Sprint 1\)/);
+    assert.equal(api.writes()[1].body?.epicId, null);
+  });
+
+  it('update_ticket changes the epic, takes an id and clears it with "none"', async () => {
+    const byName = await call('update_ticket', { key: 'SUP-1', epic: 'checkout' });
+    assert.equal(byName.text, 'SUP-1 updated (epic: Checkout).');
+    const byPart = await call('update_ticket', { key: 'SUP-1', epic: 'mobile', title: 'New' });
+    assert.equal(byPart.text, 'SUP-1 updated (title, epic: Checkout mobile).');
+    await call('update_ticket', { key: 'SUP-1', epic: 'ep-1' });
+    const cleared = await call('update_ticket', { key: 'SUP-1', epic: 'none' });
+    assert.equal(cleared.text, 'SUP-1 updated (epic: none).');
+    assert.deepEqual(
+      api.patches().map((c) => c.body),
+      [{ epicId: 'ep-2' }, { title: 'New', epicId: 'ep-3' }, { epicId: 'ep-1' }, { epicId: null }],
+    );
+    assert.equal(epicReads(), 1);
+  });
+
+  it('an unknown or ambiguous epic is answered with the epics, and nothing is written', async () => {
+    const unknown = await call('update_ticket', { key: 'SUP-1', epic: 'Payments' });
+    assert.equal(unknown.isError, true);
+    assert.equal(unknown.text, 'No epic "Payments" in SUP. Its epics: Facturación, Checkout, Checkout mobile.');
+    const ambiguous = await call('create_ticket', { project: 'SUP', title: 'X', type: 'task', epic: 'check' });
+    assert.equal(ambiguous.isError, true);
+    assert.equal(
+      ambiguous.text,
+      '"check" matches several epics in SUP: Checkout (id ep-2), Checkout mobile (id ep-3). Use the full name, or the id.',
+    );
+    assert.equal(api.writes().length, 0);
+  });
+
+  it('get_ticket shows the epic, and reads the epics only for a ticket that has one', async () => {
+    const without = await call('get_ticket', { key: 'SUP-1', include_comments: false });
+    assert.match(without.text, /^Sprint: backlog$/m);
+    await call('search_tickets', {});
+    assert.equal(epicReads(), 0);
+    const first = await call('get_ticket', { key: 'SUP-3', include_comments: false });
+    assert.match(first.text, /^Sprint: Sprint 1 · Epic: Facturación$/m);
+    await call('get_ticket', { key: 'SUP-3', include_comments: false });
+    assert.equal(epicReads(), 1);
+  });
+
+  it('get_ticket reloads the epics for one created after the last read', async () => {
+    await call('list_epics', { project: 'SUP' });
+    api.epics = [newEpic, ...api.epics];
+    api.tickets.find((t) => t.key === 'SUP-1')!.epicId = newEpic.id;
+    assert.match((await call('get_ticket', { key: 'SUP-1' })).text, /Epic: Refunds/);
+  });
+
+  it('with an older API the epic is left out and the epic tools say why', async () => {
+    api.oldApi = true;
+    const read = await call('get_ticket', { key: 'SUP-3', include_comments: false });
+    assert.equal(read.isError, false);
+    assert.match(read.text, /^Sprint: Sprint 1$/m);
+    const subtask = await call('create_ticket', { project: 'SUP', title: 'Sub', type: 'task', parent: 'SUP-3' });
+    assert.match(subtask.text, /^Created SUP-9 .*\(Nuevo, Sprint 1\)\.$/);
+    assert.equal((await call('update_ticket', { key: 'SUP-3', epic: 'none' })).isError, false);
+    api.calls = [];
+    for (const [name, args] of [
+      ['list_epics', { project: 'SUP' }],
+      ['create_epic', { project: 'SUP', name: 'Refunds' }],
+      ['update_ticket', { key: 'SUP-1', epic: 'Checkout' }],
+      ['create_ticket', { project: 'SUP', title: 'X', type: 'task', epic: 'Checkout' }],
+    ] as const) {
+      const result = await call(name, args);
+      assert.equal(result.isError, true, name);
+      assert.match(result.text, /does not open epics to API tokens.*update Kanbio/, name);
+    }
+    assert.equal(api.writes().length, 0);
   });
 });
 
