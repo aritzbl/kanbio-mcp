@@ -3,6 +3,28 @@ import { KanbioApiError, KanbioClient } from './client.js';
 export const TICKET_TYPES = ['bug', 'task', 'story'] as const;
 export const PRIORITIES = ['low', 'medium', 'high', 'critical'] as const;
 export const STORY_POINTS = [1, 2, 3, 5, 8, 13, 21] as const;
+export const EPIC_COLORS = [
+  'violet',
+  'blue',
+  'cyan',
+  'teal',
+  'green',
+  'yellow',
+  'orange',
+  'red',
+  'burgundy',
+  'pink',
+  'indigo',
+  'sky',
+  'emerald',
+  'lime',
+  'amber',
+  'coral',
+  'rose',
+  'fuchsia',
+  'plum',
+  'brown',
+] as const;
 
 export interface Project {
   id: string;
@@ -28,6 +50,15 @@ export interface Sprint {
   status: 'planned' | 'active' | 'completed';
   startDate: string | null;
   endDate: string | null;
+}
+
+export interface Epic {
+  id: string;
+  name: string;
+  description: string | null;
+  color: string;
+  /** YYYY-MM-DD. */
+  dueDate: string | null;
 }
 
 /** The parent of a subtask, as every ticket response carries it. */
@@ -139,7 +170,8 @@ export function personName(member: Pick<Member, 'displayName' | 'firstName' | 'l
   );
 }
 
-function normalize(text: string): string {
+/** For comparing names: case, accents and outer spaces do not matter. */
+export function normalize(text: string): string {
   return text
     .normalize('NFD')
     .replace(/\p{Diacritic}/gu, '')
@@ -148,14 +180,15 @@ function normalize(text: string): string {
 }
 
 /**
- * Kanbio as the tools see it: projects by key, tickets by key, people and
- * sprints by name. Lists that rarely change are cached for a minute.
+ * Kanbio as the tools see it: projects by key, tickets by key, people,
+ * sprints and epics by name. Lists that rarely change are cached for a minute.
  */
 export class Kanbio {
   private projectsCache: Cached<Project[]> | null = null;
   private meCache: Cached<Member> | null = null;
   private readonly members = new Map<string, Cached<Member[]>>();
   private readonly sprints = new Map<string, Cached<Sprint[]>>();
+  private readonly epics = new Map<string, Cached<Epic[]>>();
   private readonly workflows = new Map<string, Cached<Workflow>>();
 
   constructor(readonly api: KanbioClient) {}
@@ -233,6 +266,27 @@ export class Kanbio {
     );
   }
 
+  projectEpics(projectId: string): Promise<Epic[]> {
+    return this.cached(
+      this.epics.get(projectId),
+      () =>
+        this.api.get<Epic[]>(`/projects/${projectId}/epics`).catch((error: unknown) => {
+          // An older API keeps the epics closed to tokens.
+          if (
+            error instanceof KanbioApiError &&
+            error.status === 403 &&
+            /not available to API tokens/.test(error.apiMessage)
+          ) {
+            throw new ToolInputError(
+              'This Kanbio does not open epics to API tokens: its API is older than the epic tools need. Do not retry; tell the user to update Kanbio, or to do it in the web app.',
+            );
+          }
+          throw error;
+        }),
+      (entry) => this.epics.set(projectId, entry),
+    );
+  }
+
   projectWorkflow(projectId: string): Promise<Workflow> {
     return this.cached(
       this.workflows.get(projectId),
@@ -252,6 +306,25 @@ export class Kanbio {
     }
     this.workflows.delete(ticket.projectId);
     return this.projectWorkflow(ticket.projectId);
+  }
+
+  /**
+   * The epic of the ticket, if it has one. Reloads the list when the cached
+   * one does not have it (it was just created).
+   */
+  async ticketEpic(ticket: Ticket): Promise<Epic | undefined> {
+    if (!ticket.epicId) return undefined;
+    const find = async () =>
+      (await this.projectEpics(ticket.projectId)).find((e) => e.id === ticket.epicId);
+    const epic = await find();
+    if (epic) return epic;
+    this.forgetEpics(ticket.projectId);
+    return find();
+  }
+
+  /** Forgets the epics of a project (to read them fresh, or after creating one). */
+  forgetEpics(projectId: string): void {
+    this.epics.delete(projectId);
   }
 
   /** Forgets the sprints of a project (after moving tickets around). */
@@ -338,6 +411,32 @@ export class Kanbio {
       wanted === 'active'
         ? `${project?.key ?? 'The project'} has no active sprint. Open sprints: ${listed}.`
         : `No sprint "${query}" in ${project?.key ?? 'the project'}. Open sprints: ${listed}.`,
+    );
+  }
+
+  /** An epic of the project by id, name or part of the name. */
+  async epic(projectId: string, query: string): Promise<Epic> {
+    const epics = await this.projectEpics(projectId);
+    const wanted = normalize(query);
+    const exact = epics.filter(
+      (e) => e.id === query.trim() || normalize(e.name) === wanted,
+    );
+    const found =
+      exact.length > 0 || !wanted
+        ? exact
+        : epics.filter((e) => normalize(e.name).includes(wanted));
+    if (found.length === 1) return found[0];
+    const key = (await this.projectById(projectId))?.key ?? 'the project';
+    if (found.length === 0) {
+      throw new ToolInputError(
+        `No epic "${query}" in ${key}. Its epics: ${epics.map((e) => e.name).join(', ') || 'none'}.`,
+      );
+    }
+    // Kanbio allows two epics with the same name: only the id tells them apart.
+    throw new ToolInputError(
+      `"${query}" matches several epics in ${key}: ${found
+        .map((e) => `${e.name} (id ${e.id})`)
+        .join(', ')}. Use the full name, or the id.`,
     );
   }
 }

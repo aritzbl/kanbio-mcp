@@ -12,7 +12,8 @@ It runs locally over stdio (`npx -y @kanbio/mcp`) and calls the Kanbio REST API.
 In Kanbio, open **Conectar con IA** in the sidebar and create a token:
 
 - **Leer y comentar** (default): read tickets and comment.
-- **Personalizado**: pick the permissions (create, edit, change status, assign, plan sprints).
+- **Personalizado**: pick the permissions (create, edit, change status, assign, plan
+  sprints, which also creates epics).
 - Projects: all yours (also the ones you join later) or some of them.
 - Expiration: 30 days, 90 days or never.
 
@@ -70,23 +71,25 @@ variables above.
 ## Tools
 
 Tickets are identified by key (`PROJ-12`) and projects by key (`PROJ`). People by `me`, email or
-name; sprints by `active`, `backlog` or name.
+name; sprints by `active`, `backlog` or name; epics by name.
 
 | Tool | What it does | Permission |
 | --- | --- | --- |
 | `list_projects` | Projects the token reaches, with your role | `tickets:read` |
 | `search_tickets` | Search by project, status (state names), open or finished, assignee, sprint and text, with a limit | `tickets:read` |
-| `get_ticket` | A ticket with its status, where it can move, parent or subtasks, description and comments | `tickets:read` |
+| `get_ticket` | A ticket with its status, where it can move, epic, parent or subtasks, description and comments | `tickets:read` |
 | `list_sprints` | Sprints of a project | `tickets:read` |
+| `list_epics` | Epics of a project, with due date and description | `tickets:read` |
 | `list_members` | Members of a project (email and role) | `tickets:read` |
 | `my_tickets` | Tickets assigned to you (open ones, or all) | `tickets:read` |
 | `add_comment` | Comment, with mentions and files (shown "via AI") | `comments:write` |
 | `change_status` | Move to another state of the project's workflow, by name | `tickets:status` |
 | `assign_ticket` | Assign or unassign | `tickets:assign` |
-| `create_ticket` | Create a ticket in the first state (backlog or a sprint), optionally as a subtask (`parent`), with files in the description | `tickets:create` |
-| `update_ticket` | Edit title, description, type, priority, points, labels, parent; add files to the description | `tickets:edit` |
+| `create_ticket` | Create a ticket in the first state (backlog or a sprint), optionally in an epic (`epic`) or as a subtask (`parent`), with files in the description | `tickets:create` |
+| `update_ticket` | Edit title, description, type, priority, points, labels, epic, parent; add files to the description | `tickets:edit` |
 | `move_to_sprint` | Move tickets to a sprint or the backlog | `sprints:write` |
 | `create_sprint` | Create a sprint (it starts active; optional name and goal). Only a PM of the project or a superadmin, and only while the project has no active sprint | `sprints:write` |
+| `create_epic` | Create an epic (optional description, color and due date), unless the project already has one with that name. Only a PM of the project or a superadmin | `sprints:write` |
 
 No tool deletes anything (it only discards the files it has just uploaded when saving fails). Read tools are marked `readOnlyHint`; write tools
 `destructiveHint: false`, so clients can ask before running them.
@@ -118,13 +121,27 @@ A ticket can have subtasks (one level only; a subtask lives in the project of it
 - `search_tickets` and `my_tickets` end the line of a subtask with `↳ PARENT-KEY` and the line of a
   parent with `subtasks 2/5` (done/total). Tickets without parent or subtasks look as before.
 - `create_ticket` takes `parent` (a key such as `PROJ-12`, same project). The subtask inherits the
-  parent's sprint and epic unless you give a `sprint` (`backlog` keeps it out of any sprint).
+  parent's sprint and epic unless you give a `sprint` (`backlog` keeps it out of any sprint) or an
+  `epic` (`none` keeps it out of any epic).
 - `update_ticket` takes `parent`: a key to link or change the parent, or `none` to unlink. A parent
   from another project is rejected before calling the API.
 - API errors `PARENT_IS_SELF`, `PARENT_NOT_FOUND`, `PARENT_IS_SUBTASK` and `TICKET_HAS_SUBTASKS`
   come back as plain sentences.
 
 Needs a Kanbio API with subtasks. An older one does not send the fields, and nothing changes.
+
+### Epics
+
+- `list_epics` gives the names; `create_epic` creates one (`sprints:write` and the PM role, or
+  superadmin). Editing and deleting epics stay in the web app.
+- `create_ticket` and `update_ticket` take `epic`: a name (case and accents do not matter; part of
+  it is enough when only one epic matches) or `none`. It needs no more than each tool's own
+  permission. An unknown or ambiguous name is answered with the epics it could be.
+- `get_ticket` shows the epic next to the sprint. The lists of tickets do not.
+
+Needs a Kanbio API that opens epics to tokens. With an older one `list_epics`, `create_epic` and an
+epic name in `epic` answer that Kanbio has to be updated, and the other tools work as before,
+without the epic.
 
 ### Files and photos
 
